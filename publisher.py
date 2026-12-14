@@ -460,7 +460,11 @@ def write_base_site(out,parts,title,frame=None,enh=None):
     eo=dict(enh or {}); ctx={'title':title,'first_section':[sem.CONV['visual_id']]}
     new,estats,ecss,emeta=enhance.enhance({'main':parts['main'],'header':header_ph,'footer':parts['footer'],'quick':parts['quick']},ctx,eo)
     parts['main'],header_ph,parts['footer'],parts['quick']=new['main'],new['header'],new['footer'],new['quick']
+    _dw=lambda h: re.sub(r' data-w="[0-9]+"','',h) if isinstance(h,str) else h
+    parts['main'],header_ph,parts['footer'],parts['quick']=_dw(parts['main']),_dw(header_ph),_dw(parts['footer']),_dw(parts['quick'])
     parts['main_css']=parts['main_css']+('\n'+ecss if ecss else ''); parts['_enh']=estats
+    if 'class="chev' in (parts['main']+header_ph+parts['footer']+parts['quick']):   # 화살표(↓ 등)를 글자 대신 CSS 꺾쇠로 그린 것
+        parts['main_css']+='\n.chev{display: inline-block; width: .5em; height: .5em; margin: 0 .15em; border: solid currentColor; border-width: 0 1px 1px 0; opacity: .6; transform: translateY(-.2em) rotate(45deg); box-sizing: border-box;}\n.chev.up{transform: translateY(.1em) rotate(-135deg);}\n.chev.rt{transform: rotate(-45deg);}\n.chev.lf{transform: rotate(135deg);}\n'
     if emeta: head=head.replace('</title>','</title>\n'+emeta.rstrip('\n'),1)
     if parts.get('font_stubs'):   # 글꼴 파일이 없는 글꼴: @font-face 자리를 만든다
         fcss='@charset "utf-8";\n/* 웹폰트 파일(woff2)을 /fonts/ 폴더에 넣으면 적용됩니다. 파일이 없으면 시스템 글꼴로 표시됩니다. */\n'+''.join(

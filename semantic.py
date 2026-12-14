@@ -66,6 +66,10 @@ import os as _os
 _OPT = _os.environ.get('PSDPUB_OPT', 'snap,merge,line')  # 시험용 스위치(기본: 모두 켬)
 
 
+_PH = re.compile(r'(입력|선택|검색|작성|적어)[가-힣\s]*(하세요|해주세요|해 주세요|해주십시오|주세요|\.{3}|…)?\s*$')
+ARROWS = {'↓': 'dn', '↑': 'up', '→': 'rt', '←': 'lf', '⌄': 'dn', '﹀': 'dn'}
+
+
 def snap_len(v):
     """tidy 간격 단위(작은 값은 2·4·5·6·8·10, 10 이상은 5의 배수)로 맞춘 값(px)."""
     sg = -1 if v < 0 else 1
@@ -108,6 +112,9 @@ class Semantic:
         self.elems = []  # (CSS 경로, PSD 영역, 글자/버튼 rec): 불일치 보고서에서 '어느 CSS를 고칠지' 알려주기 위한 기록
         self.lifted = set()  # 묶음 밖으로 꺼낸 구분선 레이어
         self.hidden = set()  # 변환에서 제외할 레이어(헤더 하단선 등)
+        self.strays = {}
+        self.stray_to = {}   # 엉뚱한 그룹에 들어 있는 레이어 id → 실제로 속한 그룹 id (시안 정리 실수 보정)
+        self.owner = set()   # 지금 변환 중인 영역(묶음)에 든 그룹 id
         self.loose_bg = {}   # 그룹 밖(루트)에 있는 전체 폭 배경 레이어 → 섹션
         self._align = {}
         self.font_stubs = {}   # 글꼴 파일이 없는 글꼴 → 표시 이름 (css/fonts.css 의 @font-face 자리용)
@@ -131,6 +138,7 @@ class Semantic:
     # ---------- 공통 ----------
     def vis(self, l):
         if not (l.is_visible() and l.width > 0 and l.height > 0) or id(l) in self.hidden: return False
+        if id(l) in self.stray_to and self.stray_to[id(l)] not in self.owner: return False
         if not l.is_group():   # 캔버스 밖으로 완전히 나간 레이어(작업 중 남은 찌꺼기 등)는 무시
             b = l.bbox
             if b[2] <= 0 or b[0] >= self.W or b[3] <= 0 or b[1] >= self.H: return False
@@ -418,6 +426,8 @@ class Semantic:
                     pieces.append(('g', len(sub), ru) if sub.strip(' ') == '' and len(sub) >= 2 else ('t', sub, ru))
 
         def rt(t, ru):
+            if t.strip() in ARROWS and len(runs) > 1:   # 화살표 글자(↓ 등): 글꼴마다 모양이 달라 어긋나므로 CSS 꺾쇠(<i class="chev">)로 그린다
+                return f'<i class="chev {ARROWS[t.strip()]}" aria-hidden="true"></i>'
             t = html.escape(t)
             diff = (ru['color'] != base['color'], ru['weight'] != base['weight'], round(ru['font_size_px']) != round(base['font_size_px']))
             if not any(diff): return t
@@ -499,6 +509,12 @@ class Semantic:
             try: im = par.composite(viewport=l.bbox, force=True, layer_filter=lambda x: id(x) in keep)
             except Exception: im = None
             if im is not None: return self.save_img(im, 'img', self.rid(l))
+        if self.has_rmask(l) and l.opacity >= 254:   # 레이어 마스크로 가려진 부분(로고 글자를 지우고 따로 얹는 경우 등)은 지운 채로 저장
+            try:
+                im = l.composite(force=True)
+                if im is not None and im.convert('RGBA').getchannel('A').getextrema()[1] > 0: return self.save_img(im, 'img', self.rid(l))
+            except Exception: pass
+            im = None
         try:
             im = l.topil()  # 클리핑된 레이어도 자기 픽셀 그대로 추출
             if im is not None and im.convert('RGBA').getchannel('A').getextrema()[1] == 0: im = None
@@ -598,7 +614,8 @@ class Semantic:
         inner, rec['gaps'] = self.text_inner(l)
         if li: inner = f'<a href="#">{inner}</a>'
         self.r.bindings.append({'layer': self.rid(l), 'role': 'semantic-text'})
-        el = f'<{tag}>{inner}</{tag}>'
+        dw = f' data-w="{round((bb[2] - bb[0]) / self.S)}"' if _PH.search(re.sub('<[^>]+>', '', inner)) else ''   # 입력칸 안내 문구면 글자 폭을 남겨 둔다(나중에 input 폭으로 쓰고 지움)
+        el = f'<{tag}{dw}>{inner}</{tag}>'
         if wrap:
             wattr = TCARD if wcls == TCARD else f'{TCARD} {wcls}'   # 공통 클래스(txt) + 고유 클래스(txt2): .txt h3 공통 규칙이 모두에 적용됨
             return Part(f'<div class="{wattr}">{el}</div>', bb, '.' + wcls, 'box')
@@ -628,7 +645,13 @@ class Semantic:
         self.reg(path, (gx0, gy0, gx1, gy1), rec)
         self.r.bindings.append({'layer': self.rid(text), 'role': 'semantic-button'})
         tagname = 'span' if cls == 'badge' else 'a'; extra = '' if cls == 'badge' else ' href="#"'
-        inner, _ = self.text_inner(text)
+        inner, bgaps = self.text_inner(text)
+        for k, gp in bgaps:   # 글자 사이를 공백으로 띄운 구간(예: "전체 공연     ↓"): 해당 span 앞 간격을 인라인으로
+            n = [0]
+            def put(m, k=k, gp=gp):
+                n[0] += 1
+                return f'<span style="margin-left:{px(gp)}">' if n[0] == k else m.group(0)
+            inner = re.sub(r'<span>', put, inner)
         if rot: inner = f'<span style="display:inline-block;transform:rotate({rot}deg)">{inner}</span>'
         return Part(f'<{tagname} class="{cls}"{extra}>{inner}</{tagname}>', (gx0, gy0, gx1, gy1), '', 'btn', rec, tagname)
 
@@ -729,6 +752,11 @@ class Semantic:
                 if W_ - others_w > 2 * self.S: line_w = W_   # 선이 가장 넓으면 묶음 폭을 선 폭으로
                 parts = out_parts
         self.set_sels(parts)
+        if is_list:   # 목록(ul>li)에서는 항목마다 <li> 로 감싸므로 글자·버튼은 li 안의 첫 자식이다
+            for q in parts:
+                if q.kind in ('text', 'btn'):
+                    q.sel = f'{q.tag}:nth-child(1)'
+                    if q.rec is not None: q.rec['sel'] = q.sel
         for i, q in enumerate(parts): frs.append(f'li:nth-child({i + 1})' if is_list else q.sel)
         bb = (min(q.bbox[0] for q in parts), min(q.bbox[1] for q in parts), max(q.bbox[2] for q in parts), max(q.bbox[3] for q in parts))
         for q, fr in zip(parts, frs):
@@ -952,6 +980,14 @@ class Semantic:
                 skip.add(id(c)); continue
             leaves = [d for d in c.descendants() if not d.is_group() and self.vis(d)] if c.is_group() else [c]
             if not leaves or any(d.kind not in ('pixel', 'shape') for d in leaves): continue
+            if c.height < 0.6 * g.height and g.height > 1.6 * c.height and len(list(g)) > 2: continue   # 그룹 일부 구간만 덮는 띠(네이비 배너 등)는 배경이 아니라 일반 이미지로
+            if c.is_group() and any(d.kind == 'pixel' for d in leaves):
+                # 사진이 여러 장 흩어져 있는 그룹(투명 영역이 많음)은 섹션 배경이 아니라 개별 이미지로 둔다
+                try:
+                    cim = c.composite(force=True, layer_filter=lambda x: x.is_visible())
+                    if cim is not None and cim.mode == 'RGBA' and sum(cim.getchannel('A').resize((64, 64)).getdata()) / 4096 < 215: continue
+                except Exception:
+                    pass
             skip.add(id(c)); box = tuple(c.bbox) if box is None else (min(box[0], c.bbox[0]), min(box[1], c.bbox[1]), max(box[2], c.bbox[2]), max(box[3], c.bbox[3]))
             if all(d.kind == 'shape' for d in leaves):
                 decl += [x for x in self.shape_style(leaves[0]) if x.startswith('background')]
@@ -1017,17 +1053,48 @@ class Semantic:
         if INNER >= WIDE: WIDE = INNER + 200
         self.notes.append(f'컨테이너 폭 자동 인식: {" / ".join(msg)} (섹션 {len(ws)}개 분석)')
 
+    def find_strays(self, groups, header, fixed):
+        """시안에서 레이어가 엉뚱한 그룹에 들어간 경우(예: 목록 영역의 아이콘이 히어로 그룹 안에) 실제 위치의 그룹으로 옮긴다.
+        기준: 레이어가 자기 그룹의 나머지 내용 범위를 벗어나 있고, 다른 그룹의 내용 범위 안에 완전히 들어 있을 때."""
+        reg = [g for g in groups if g is not header and not fixed(g) and not re.search(r'foot|푸터', g.name, re.I)]
+        leaves = {id(g): [d for d in g.descendants() if not d.is_group() and d.is_visible() and d.width > 0 and d.height > 0] for g in reg}
+        nclip = lambda ls: [d for d in ls if not getattr(d, 'clipping', False)] or ls
+        def union(ls):
+            return (min(o.bbox[0] for o in ls), min(o.bbox[1] for o in ls), max(o.bbox[2] for o in ls), max(o.bbox[3] for o in ls))
+        inside = lambda b, c, k=0: b[0] >= c[0] - k and b[1] >= c[1] - k and b[2] <= c[2] + k and b[3] <= c[3] + k
+        for g in reg:
+            ls = leaves[id(g)]
+            if len(ls) < 4: continue
+            for d in ls:
+                if getattr(d, 'clipping', False) or d.kind == 'type': continue
+                others = [o for o in ls if o is not d and not getattr(o, 'clipping', False)]   # 클리핑 레이어는 기준 도형 범위로 잘리므로 제외
+                if inside(d.bbox, union(others), 2 * self.S): continue
+                for h in reg:
+                    if h is g or len(leaves[id(h)]) < 2: continue
+                    if inside(d.bbox, union(nclip(leaves[id(h)]))) and not inside(d.bbox, union(others)):
+                        self.stray_to[id(d)] = id(h); self.strays.setdefault(id(h), []).append(d)
+                        self.notes.append(f'레이어 "{d.name}"({self.rid(d)})은 "{g.name}" 그룹 안에 있지만 위치상 "{h.name}" 영역에 속해 그쪽으로 옮겼습니다.')
+                        break
+
     def build(self, out):
         self.out = out
         groups = [l for l in self.psd if l.is_group() and self.vis(l)]
         if self.only: groups = [g for g in groups if any(o.lower() in g.name.lower() for o in self.only)]
         groups.sort(key=self.content_top)
+        # 그룹 이름이 "01. TOP", "02. MVISUAL", "03 SEC1" 처럼 번호로 시작하면 디자이너가 정한 순서를 따른다
+        # (큰 장식 원·선이 그룹 밖으로 삐져나가면 내용 위치만으로는 순서가 뒤바뀐다)
+        num = lambda g: (lambda m: int(m.group(1)) if m else None)(re.match(r'\s*(\d{1,2})\s*[.\-_ )]', g.name))
+        if sum(1 for g in groups if num(g) is not None) >= 3:
+            nums = sorted((g for g in groups if num(g) is not None), key=num)
+            it = iter(nums)
+            groups = [next(it) if num(g) is not None else g for g in groups]   # 번호 없는 그룹(푸터·퀵메뉴 등)은 제자리, 번호 있는 그룹 자리만 번호순으로 채움
         for l in self.psd:   # 그룹 밖 전체 폭 배경 레이어 → 그 범위 안에 든 섹션의 배경
             if l.is_group() or not self.vis(l) or l.kind not in ('pixel', 'shape') or l.bbox[0] > 2 * self.S or l.bbox[2] < self.W - 2 * self.S or l.height >= 0.9 * self.H: continue
             for g in groups:
                 if l.bbox[1] - 2 * self.S <= g.bbox[1] and g.bbox[3] <= l.bbox[3] + 2 * self.S and id(g) not in self.loose_bg and not self.hidden & {id(l)}: self.loose_bg[id(g)] = l
         header = next((g for g in groups if re.search(r'top|header|헤더', g.name, re.I) and g.height < 200 * self.S), None)
-        fixed = lambda g: g.bbox[0] > 0.9 * self.W and g.height < 0.5 * self.H
+        fixed = lambda g: g.bbox[0] > 0.9 * self.W and (g.height < 0.5 * self.H or g.width < 0.04 * self.W)   # 오른쪽 끝에 붙은 작은 요소(퀵메뉴·세로로 긴 스크롤 안내 등)
+        self.find_strays(groups, header, fixed)
         self.auto_widths(groups, header, fixed)
         top = bottom = aside = ''; hdr_bottom = 0; n = 0
         total = max(1, len(groups)); done = 0
@@ -1082,7 +1149,7 @@ class Semantic:
                 if not it: continue
                 q = self.render(('leaf', it), [('#' + QID)])
                 x0, y0, x1, y1 = g.bbox
-                self.rules[(('#' + QID),)] = ['position:fixed', f'right:{px(self.W - x1)}', f'top:{px(y0)}', 'z-index:999']
+                self.rules[(('#' + QID),)] = ['position:fixed' if g.height < 0.5 * self.H else 'position:absolute', f'right:{px(self.W - x1)}', f'top:{px(y0)}', 'z-index:999']
                 aside = f'<aside id="quick">{q.html}</aside>'
                 self.notes.append(f'#quick ← PSD 그룹 "{g.name}" ({self.rid(g)}): 화면 오른쪽에 고정(position:fixed)')
                 continue
@@ -1091,12 +1158,12 @@ class Semantic:
             elif first: sid = VID
             else: n += 1; sid = f'{SPFX}{n}'
             first = first and is_footer
-            self.sec = sid; self._carry = 0.0
+            self.sec = sid; self._carry = 0.0; self.owner = {id(m) for m in cl}
             self.sec_names[sid] = re.sub(r'[^0-9A-Za-z가-힣 ._-]', '', g.name)
             self.sec_ranges[sid] = (min(x.bbox[1] for x in cl), max(x.bbox[3] for x in cl), self.sec_names[sid])
             if extras: self.notes.append(f'{"#" + sid}: 나란히 놓인 그룹 {", ".join(chr(34) + e.name + chr(34) for e in extras)} 를 같은 영역에 좌우로 배치했습니다.')
             bg_decl, bg_skip, bg_box = self.section_bg(g)
-            its = self.merge_blend_cards(self.lift_lines([i for i in (self.item(c) for c in list(g) + extras if self.vis(c) and id(c) not in bg_skip) if i]))
+            its = self.merge_blend_cards(self.lift_lines([i for i in (self.item(c) for c in list(g) + extras + [d for m in cl for d in self.strays.get(id(m), [])] if self.vis(c) and id(c) not in bg_skip) if i]))
             if not its: continue
             w = max(i['bbox'][2] for i in its) - min(i['bbox'][0] for i in its)
             wide = w > (INNER + 10) * self.S; box = WCLS if wide else BCLS
@@ -1119,6 +1186,8 @@ class Semantic:
                 self.rules[('#' + sid, '.' + box)] = [f'padding:0 {px(x0 - base)}', 'box-sizing:border-box']
             elif x0 - base > 2 * self.S: self.rules[('#' + sid, '.' + box)] = [f'padding-left:{px(x0 - base)}']
             elif left_over: self.rules[('#' + sid, '.' + box)] = ['position:relative', f'left:{px(x0 - base)}']  # 왼쪽으로 삐져나간 행(로고 슬라이드 등)
+            if y0 < start - 2 * self.S:   # 내용이 섹션 시작보다 위로 삐져나온 시안(큰 장식 원 등): 내용 원점을 PSD 위치에 맞춰 끌어올린다
+                self.rules.setdefault(('#' + sid, '.' + box), []).append(f'margin-top:-{px(start - y0)}')
             prev = bot0
             if is_footer: bottom = f'<footer id="footer"><div class="{box}">{q.html}</div></footer>'
             else: bodies.append(f'<section id="{sid}"><div class="{box}">{q.html}</div></section>')

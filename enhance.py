@@ -238,12 +238,26 @@ def _field_kind(label, loose=False):
     return None
 
 
+def _est_em(t):
+    """글자 폭 추정(em): 한글·한자 1, 숫자 .58, 영문 .55~.65, 공백 .28, 가운뎃점 등 .3 — 안내 문구가 잘리지 않을 만큼의 입력칸 폭."""
+    w = 0.0
+    for ch in t:
+        o = ord(ch)
+        if 0xAC00 <= o <= 0xD7A3 or 0x3130 <= o <= 0x318F or 0x4E00 <= o <= 0x9FFF or 0xFF00 <= o <= 0xFFEF: w += 1.0
+        elif ch == ' ': w += 0.28
+        elif ch.isdigit(): w += 0.58
+        elif ch.isupper(): w += 0.65
+        elif ch.isalpha(): w += 0.55
+        else: w += 0.32
+    return w
+
+
 def _input_for(typ, name, ph, cls, used):
     k = name; i = used.get(name, 0); used[name] = i + 1
     if i: k = f'{name}{i + 1}'
     cl = (cls + ' ' if cls else '') + 'pg-field'
     if typ == 'textarea': return N('textarea', [['class', cl], ['name', k], ['placeholder', ph], ['aria-label', ph or name]])
-    return N('input', [['class', cl], ['type', typ], ['name', k], ['placeholder', ph], ['aria-label', ph or name], ['size', str(max(4, int(len(ph) * 1.8) + 2))]], True)
+    return N('input', [['class', cl], ['type', typ], ['name', k], ['placeholder', ph], ['aria-label', ph or name], ['size', str(max(4, int(len(ph) * 2.2) + 2))]] + ([['style', 'width:%.1fem' % (_est_em(ph) * 1.04 + 0.3)]] if 'pg-auto' in cls else []), True)
 
 
 def forms(root, stats):
@@ -270,9 +284,12 @@ def forms(root, stats):
                 if t and len(t) <= 30 and PLACEHOLDER.search(t) and len(k.kids) == 1:
                     kind = _field_kind(t, True) or ('text', 'field')
                     typ, name = kind
-                    new = _input_for(typ, name, t, ' '.join(k.classes()), used)
-                    k.tag = new.tag; k.attrs = new.attrs; k.kids = new.kids; k.selfclose = new.selfclose
-                    if k.tag == 'input': k.kids = []
+                    new = _input_for(typ, name, t, 'pg-auto', used)
+                    dw = k.get('data-w')
+                    if dw and dw.isdigit():   # PSD 글자 폭 그대로(추정치 대신)
+                        new.attrs = [a_ for a_ in new.attrs if a_[0] != 'style'] + [['style', f'width:{int(dw) + 14}px;margin-right:-14px']]
+                    # p/span 은 그대로 두고 안에 input 을 넣는다: 글자 스타일 CSS(.txt p {...})가 계속 적용되고, input 은 font·색·자간을 상속
+                    k.attrs = [a_ for a_ in k.attrs if a_[0] != 'data-w']; k.kids = [new]; k.add_class('pg-wrap')
                     groups.append(n); stats['field'] = stats.get('field', 0) + 1
         # 3) 제출 링크
         if n.tag == 'a' and n.get('href') in ('#', '', None):
@@ -317,9 +334,10 @@ def _desc_all(n): return list(_desc(n))
 def has_img(n): return any(isinstance(k, N) and k.tag == 'img' for k in [n] + list(_desc(n)))
 
 
-FORM_CSS = ('.pg-field{display:block;width:100%;height:100%;box-sizing:border-box;border:0;background:transparent;outline:0;padding:0;margin:0;font:inherit;color:inherit;resize:none}\n'
+FORM_CSS = ('.pg-field{display:block;width:100%;height:100%;box-sizing:border-box;border:0;background:transparent;outline:0;padding:0;margin:0;font:inherit;letter-spacing:inherit;word-spacing:inherit;color:inherit;resize:none}\n'
             'input.pg-field::placeholder,textarea.pg-field::placeholder{color:inherit;opacity:.7}\n'
-            '.pg-wrap > .pg-field{position:relative}\n')
+            '.pg-wrap > .pg-field{position:relative}\n'
+            'input.pg-auto{max-width:100%}\n')
 
 
 def guess_title(main_html, title):
