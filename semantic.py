@@ -863,6 +863,29 @@ class Semantic:
         self.notes.append(f'{" > ".join(p)}: 사진 영역(.{tcls})과 글자 영역(.{icls})으로 나눠 만들었습니다.')
         return Part(f'<div class="{cls}">{thumb}<div class="{icls}">{q.html}</div></div>', gb, '.' + cls, 'card')
 
+    def deinterleave(self, kids):
+        """형제 그룹끼리 서로 걸쳐(한쪽이 다른 쪽을 완전히 품지 않고 겹침) 있으면 그룹 경계가 의미 없는 것(입력칸 도형은 한 그룹, 안내 문구는 다른 그룹 등)이라
+        겹친 그룹들을 풀어 내용물(자식)을 한 줄로 늘어놓는다. 그래야 위치로 짝이 맞춰진다."""
+        for _ in range(3):
+            gs = [c for c in kids if c.is_group() and id(c) not in self.chains and not getattr(c, 'clipping', False)]
+            if len(gs) < 2 and not (gs and len(kids) > 1): break
+            def part(a, b):
+                x0, y0, x1, y1 = max(a.bbox[0], b.bbox[0]), max(a.bbox[1], b.bbox[1]), min(a.bbox[2], b.bbox[2]), min(a.bbox[3], b.bbox[3])
+                if x1 <= x0 or y1 <= y0: return False
+                inter = (x1 - x0) * (y1 - y0)
+                sm = min(a.width * a.height, b.width * b.height)
+                if sm <= 0 or inter >= 0.98 * sm: return False   # 한쪽이 다른 쪽을 품은 경우(카드 배경 등)는 정상 구조
+                return inter >= 0.12 * sm
+            hit = [c for c in gs if any(o is not c and part(c, o) and (o.is_group() or o.kind in ('shape', 'type')) for o in kids)]
+            hit = [c for c in hit if len(list(c)) <= 40]
+            if not hit: break
+            out = []
+            for c in kids:
+                if c in hit: out += [k for k in c if self.vis(k) and id(k) not in self.lifted]
+                else: out.append(c)
+            kids = out
+        return kids
+
     def render_group(self, g, path, role=None):
         self._carry = 0.0
         if id(g) in self.chains:  # 그룹 전체에 색 입히기 등 클리핑이 걸린 경우(로고 등): 한 장의 이미지로 저장
@@ -875,7 +898,7 @@ class Semantic:
                 self.rule(path + ['.' + cls, '.pic'], ['display:block', 'width:' + px(x1 - x0), 'height:auto', 'max-width:100%'])
                 self.notes.append(f'{self.sec} .{cls}: 클리핑 효과가 걸린 그룹 "{g.name}"을 이미지 한 장으로 저장(글자 포함).')
                 return Part(f'<div class="{cls}"><img class="pic" src="{src}" alt=""></div>', tuple(g.bbox), '.' + cls, 'img')
-        kids = [c for c in g if self.vis(c) and id(c) not in self.lifted]
+        kids = self.deinterleave([c for c in g if self.vis(c) and id(c) not in self.lifted])
         gx0, gy0, gx1, gy1 = g.bbox; ga = max(1, (gx1 - gx0) * (gy1 - gy0))
         bg = next((c for c in kids if c.kind == 'shape' and all(abs(a - b) <= 3 * self.S for a, b in zip(c.bbox, g.bbox))), None)
         # 작은 버튼: 도형 배경 + 글자 하나
@@ -977,6 +1000,7 @@ class Semantic:
     def section_bg(self, g):
         """섹션 전체 폭을 덮는 배경 레이어(도형/그림만 있는 것)를 섹션 background로 변환."""
         decl, skip, box = [], set(), None
+        self.part_bg = None
         for c in g:
             if not self.vis(c) or c.bbox[0] > 2 * self.S or c.bbox[2] < self.W - 2 * self.S: continue
             if getattr(c, 'clipping', False):   # 클리핑 레이어는 바로 아래 배경 그림에 합성되므로 따로 배경으로 쓰지 않는다
@@ -1009,12 +1033,15 @@ class Semantic:
                 for d in c.descendants():
                     if d.is_group() or not self.vis(d) or d.kind not in ('pixel', 'shape') or getattr(d, 'clipping', False): continue
                     if d.bbox[0] > 2 * self.S or d.bbox[2] < self.W - 2 * self.S or d.width * d.height < 0.6 * ca: continue
+                    part = d.height < 0.6 * g.height and g.height > 1.6 * d.height   # 섹션 일부 구간만 덮는 색 띠
                     im = d.composite(force=True, layer_filter=lambda x: x.is_visible())
                     if im is None: continue
                     cols = im.convert('RGB').resize((64, 64)).getcolors(64)
                     dom = max(cols)[1] if cols else None
                     if cols and all(max(abs(a - b) for a, b in zip(c[1], dom)) <= 6 for c in cols) and (im.mode != 'RGBA' or sum(im.getchannel('A').resize((64, 64)).getdata()) / 4096 >= 240):
-                        self.lifted.add(id(d)); box = tuple(d.bbox); decl.append('background:' + hexc(dom)); break
+                        self.lifted.add(id(d))
+                        if part: self.part_bg = (hexc(dom), d.bbox[1], d.bbox[3]); break   # 섹션 전체가 아니라 그 구간에만 배경색을 깐다(아래 build 에서 위치 계산)
+                        box = tuple(d.bbox); decl.append('background:' + hexc(dom)); break
                 if decl: break
         lb = self.loose_bg.get(id(g))
         if not decl and lb is not None:   # 그룹 밖(루트)의 전체 폭 단색 배경
@@ -1176,6 +1203,7 @@ class Semantic:
             bg_decl, bg_skip, bg_box = self.section_bg(g)
             its = self.merge_blend_cards(self.lift_lines([i for i in (self.item(c) for c in list(g) + extras + [d for m in cl for d in self.strays.get(id(m), [])] if self.vis(c) and id(c) not in bg_skip) if i]))
             if not its: continue
+            part_bg = self.part_bg
             w = max(i['bbox'][2] for i in its) - min(i['bbox'][0] for i in its)
             wide = w > (INNER + 10) * self.S; box = WCLS if wide else BCLS
             self.cur_cw = (WIDE if wide else INNER) * self.S
@@ -1186,6 +1214,7 @@ class Semantic:
             if top0 > y0: top0 = y0
             if bot0 < y1: bot0 = y1
             start = max(top0, prev - 60 * self.S)   # 앞 섹션 아래쪽(그림자 여백 등)과 조금 겹친 시안은 음수 margin 으로 PSD 위치에 맞춘다
+            if part_bg and not bg_decl: bg_decl = [f'background:linear-gradient({part_bg[0]},{part_bg[0]}) 0 {px(part_bg[1] - start)} / 100% {px(part_bg[2] - part_bg[1])} no-repeat']
             self.rules[('#' + sid,)] = [f'margin-top:{px(start - prev)}', f'padding-top:{px(max(0, y0 - start))}', f'padding-bottom:{px(max(0, bot0 - y1))}', 'overflow:hidden'] + bg_decl
             cw = (WIDE if wide else INNER) * self.S
             left_over, right_over = x0 - base < -2 * self.S, x1 > base + cw + 2 * self.S
@@ -1218,6 +1247,18 @@ class Semantic:
 
     def finish(self, top, main, footer, aside):
         """공통 스타일은 한 번만 정의(전역), 공통이 없으면 섹션 부모를 둔 선택자(#sec1 .l_cont .txt h3)로 정의."""
+        # .txt 와 .txt txt2 처럼 클래스를 겹쳐 쓰는 형제: .txt 에만 있는 margin 이 .txt2 에도 번지므로 .txt2 쪽에서 되돌린다
+        for key in list(self.rules.keys()):
+            if not key or not isinstance(key[-1], str): continue
+            m = re.match(r'^\.(txt|m_txt)(\d+)$', key[-1])
+            if not m: continue
+            basekey = key[:-1] + ('.' + m.group(1),)
+            base = self.rules.get(basekey)
+            if not base: continue
+            have = {x.split(':')[0] for x in self.rules[key]}
+            for x in base:
+                k = x.split(':')[0]
+                if k in ('margin-top', 'margin-bottom', 'margin-right', 'margin-left') and k not in have: self.rules[key].append(k + ':0')
         glob = OrderedDict()  # 선택자 튜플 → 선언
         # 1) 글자: (.m_txt|.txt|.gnb|.nav, 태그) 별로 2번 이상 쓰인 스타일이 있으면 그것을 전역 기본으로
         groups = {}

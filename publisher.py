@@ -278,7 +278,7 @@ def measure_match(out, manifest=None, sec_ranges=None, elems=None):
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:
         mpage = out/'.psdpub-measure-page.html'   # 지연 로딩(lazy)은 캡처 때 그림이 덜 불러와져 일치율이 들쭉날쭉하므로 측정용 사본에서만 끈다
-        try: mpage.write_text((out/'preview.html').read_text(encoding='utf-8').replace(' loading="lazy"', ''), encoding='utf-8')
+        try: mpage.write_text((out/'preview.html').read_text(encoding='utf-8').replace(' loading="lazy"', '').replace(' decoding="async"', ''), encoding='utf-8')
         except Exception: mpage = out/'preview.html'
         for _ in range(3):
             try:
