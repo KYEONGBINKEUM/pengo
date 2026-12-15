@@ -118,6 +118,7 @@ class Semantic:
         self.loose_bg = {}   # 그룹 밖(루트)에 있는 전체 폭 배경 레이어 → 섹션
         self._align = {}
         self.font_stubs = {}   # 글꼴 파일이 없는 글꼴 → 표시 이름 (css/fonts.css 의 @font-face 자리용)
+        self.cdn_fonts = set()
         self.fonts_used = {}  # 사용한 PSD 글꼴 → 구글 폰트 이름(없으면 None)
         self.img_cnt = {}  # (섹션 id, 'img'|'bg') → 저장한 개수 (파일 이름 번호용)
         self.cur_cw = 0  # 현재 섹션 컨테이너 폭(PSD px)
@@ -365,7 +366,7 @@ class Semantic:
                    'SUIT': ("'SUIT',sans-serif", None), 'Roboto': ("'Roboto',sans-serif", 'Roboto'),
                    # 자주 쓰는 글꼴: 구글 폰트로 연결(또는 시스템 글꼴). 대체 글꼴 목록을 붙여 글꼴이 늦게 와도 모양이 크게 달라지지 않게 한다.
                    'NanumGothic': ("'Nanum Gothic','Malgun Gothic',sans-serif", 'Nanum+Gothic'), 'NanumMyeongjo': ("'Nanum Myeongjo','Batang',serif", 'Nanum+Myeongjo'),
-                   'GothicA1': ("'Gothic A1','Malgun Gothic',sans-serif", 'Gothic+A1'), 'IBMPlexSansKR': ("'IBM Plex Sans KR','Malgun Gothic',sans-serif", 'IBM+Plex+Sans+KR'),
+                   'Cormorant': ("'Cormorant','Cormorant Garamond',serif", 'Cormorant'), 'GothicA1': ("'Gothic A1','Malgun Gothic',sans-serif", 'Gothic+A1'), 'IBMPlexSansKR': ("'IBM Plex Sans KR','Malgun Gothic',sans-serif", 'IBM+Plex+Sans+KR'),
                    'BlackHanSans': ("'Black Han Sans','Malgun Gothic',sans-serif", 'Black+Han+Sans'), 'DoHyeon': ("'Do Hyeon','Malgun Gothic',sans-serif", 'Do+Hyeon'),
                    'Jua': ("'Jua','Malgun Gothic',sans-serif", 'Jua'), 'GowunDodum': ("'Gowun Dodum','Malgun Gothic',sans-serif", 'Gowun+Dodum'),
                    'Inter': ("'Inter',sans-serif", 'Inter'), 'Poppins': ("'Poppins',sans-serif", 'Poppins'), 'Montserrat': ("'Montserrat',sans-serif", 'Montserrat'),
@@ -373,12 +374,13 @@ class Semantic:
                    'PlayfairDisplay': ("'Playfair Display',serif", 'Playfair+Display'), 'Cinzel': ("'Cinzel',serif", 'Cinzel'),
                    'MalgunGothic': ("'Malgun Gothic','Apple SD Gothic Neo',sans-serif", None), 'AppleSDGothicNeo': ("'Apple SD Gothic Neo','Malgun Gothic',sans-serif", None),
                    'Batang': ("'Batang','AppleMyungjo',serif", None), 'Gulim': ("'Gulim',sans-serif", None), 'Dotum': ("'Dotum',sans-serif", None)}
-    _WEIGHT_TAIL = re.compile(r'(Thin|ExtraLight|UltraLight|Light|Regular|Normal|Medium|SemiBold|DemiBold|Bold|ExtraBold|UltraBold|Black|Heavy|Italic)+$')
+    _WEIGHT_TAIL = re.compile(r'(Thin|ExtraLight|UltraLight|Light|Regular|Roman|Normal|Medium|SemiBold|DemiBold|Bold|ExtraBold|UltraBold|Black|Heavy|Italic)+$')
 
     def font_decl(self, fname):
         """PSD 글꼴 이름 → font-family. 기본 글꼴(Pretendard)은 default.css 에 있으므로 출력하지 않는다.
         알려진 글꼴은 구글 폰트로 연결하고, 모르는 글꼴은 css/fonts.css 에 @font-face 자리를 만든다."""
         fam = (fname or '').split('-')[0]
+        if fam in ('Pretendard', 'SUIT'): self.cdn_fonts.add(fam)   # 웹폰트 CDN 링크를 head 에 붙인다
         if fam in ('', 'Pretendard'): return None
         if fam not in self.KNOWN_FONTS:
             t = self._WEIGHT_TAIL.sub('', fam)
@@ -1213,6 +1215,7 @@ class Semantic:
             top0, bot0 = (bg_box[1], bg_box[3]) if bg_box else (prev, y1)
             if top0 > y0: top0 = y0
             if bot0 < y1: bot0 = y1
+            if part_bg: top0, bot0 = min(top0, part_bg[1]), max(bot0, part_bg[2])   # 색 띠가 내용보다 아래까지 이어지면 섹션도 거기까지
             start = max(top0, prev - 60 * self.S)   # 앞 섹션 아래쪽(그림자 여백 등)과 조금 겹친 시안은 음수 margin 으로 PSD 위치에 맞춘다
             if part_bg and not bg_decl: bg_decl = [f'background:linear-gradient({part_bg[0]},{part_bg[0]}) 0 {px(part_bg[1] - start)} / 100% {px(part_bg[2] - part_bg[1])} no-repeat']
             self.rules[('#' + sid,)] = [f'margin-top:{px(start - prev)}', f'padding-top:{px(max(0, y0 - start))}', f'padding-bottom:{px(max(0, bot0 - y1))}', 'overflow:hidden'] + bg_decl
@@ -1312,12 +1315,12 @@ class Semantic:
             else: r = int(a / 5 + 0.5) * 5
             return sg * r
 
-        def snap_decl(x):
+        def snap_decl(x, exact=False):
             k, v = x.split(':', 1)
             kk = k.strip()
             if not SNAP_PROP.match(kk): return x
             # tidy: 간격(margin·padding·gap)은 5px·2px 단위, 크기·위치는 정수 / exact: 모두 정수로만
-            use_unit = self.css_round != 'exact' and SPACING.match(kk)
+            use_unit = self.css_round != 'exact' and not exact and SPACING.match(kk)
             f = (lambda t: snap(t)) if use_unit else (lambda t: round(t))
             return k + ':' + re.sub(r'(-?\d+(?:\.\d+)?)px', lambda m: f'{f(float(m.group(1))):g}px', v)
         def tidy_decl(x):
@@ -1332,7 +1335,9 @@ class Semantic:
             v = re.sub(r'rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)', lambda m: f'rgba({m.group(1)},{m.group(2)},{m.group(3)},{round(float(m.group(4)), 2):g})', v)
             return k + ':' + v
         if 'snap' in _OPT:
-            for path_ in list(self.rules): self.rules[path_] = [tidy_decl(snap_decl(x)) for x in self.rules[path_]]
+            for path_ in list(self.rules):
+                sec_lvl = len(path_) == 1 and str(path_[0]).startswith('#') and path_[0] not in ('#' + HID, '#' + FID, '#' + QID)   # 섹션 사이 간격은 5px 단위로 맞추면 오차가 아래로 쌓이므로 정수 그대로
+                self.rules[path_] = [tidy_decl(snap_decl(x, sec_lvl)) for x in self.rules[path_]]
             for path_ in list(glob): glob[path_] = [tidy_decl(snap_decl(x)) for x in glob[path_]]
 
         # 4) 선택자 최적화: 자손(공백) 선택자와 자식(>) 선택자가 DOM에서 똑같은 요소를 가리킬 때만 공백 형태 사용
@@ -1408,7 +1413,7 @@ class Semantic:
             tail = [rec['sel'] or rec.get('tag') or ''] if rec else []
             sel = ' > '.join([x for x in list(path) + tail if x])
             elems.append((sel, int(bb[0]), int(bb[1]), int(bb[2] - bb[0]), int(bb[3] - bb[1])))
-        return {'header': top, 'main': main, 'footer': footer, 'quick': aside, 'layout_css': layout_css, 'main_css': main_css, 'elems': elems, 'fonts': sorted({g for g in self.fonts_used.values() if g}), 'font_stubs': dict(self.font_stubs)}
+        return {'header': top, 'main': main, 'footer': footer, 'quick': aside, 'layout_css': layout_css, 'main_css': main_css, 'elems': elems, 'fonts': sorted({g for g in self.fonts_used.values() if g}), 'cdn_fonts': sorted(self.cdn_fonts), 'font_stubs': dict(self.font_stubs)}
 
 
 # ---------- 선택자 검증용 미니 DOM ----------
