@@ -277,10 +277,13 @@ def measure_match(out, manifest=None, sec_ranges=None, elems=None):
     shot, profile = tmp/(tag+'.png'), tmp/(tag+'-profile')
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:
+        mpage = out/'.psdpub-measure-page.html'   # 지연 로딩(lazy)은 캡처 때 그림이 덜 불러와져 일치율이 들쭉날쭉하므로 측정용 사본에서만 끈다
+        try: mpage.write_text((out/'preview.html').read_text(encoding='utf-8').replace(' loading="lazy"', ''), encoding='utf-8')
+        except Exception: mpage = out/'preview.html'
         for _ in range(3):
             try:
                 subprocess.run([browser, f'--user-data-dir={profile}', '--headless=new', '--disable-gpu', '--hide-scrollbars', f'--window-size={W},{H+400}',
-                                '--virtual-time-budget=6000', f'--screenshot={shot}', (out/'preview.html').as_uri()], capture_output=True, timeout=90, creationflags=flags)
+                                '--virtual-time-budget=10000', f'--screenshot={shot}', mpage.as_uri()], capture_output=True, timeout=90, creationflags=flags)
             except Exception: pass
             if shot.exists(): break
             time.sleep(1.5)
@@ -303,6 +306,8 @@ def measure_match(out, manifest=None, sec_ranges=None, elems=None):
         return None, 0
     finally:
         try: shot.unlink()
+        except Exception: pass
+        try: (out/'.psdpub-measure-page.html').unlink()
         except Exception: pass
         shutil.rmtree(profile, ignore_errors=True)
 

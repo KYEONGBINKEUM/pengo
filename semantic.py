@@ -133,7 +133,8 @@ class Semantic:
                 if c.clipping and i > 0:
                     j = i - 1
                     while j > 0 and sibs[j].clipping: j -= 1
-                    self.chains.setdefault(id(sibs[j]), []).append(c); self.clipped.add(id(c))
+                    self.clipped.add(id(c))
+                    if c.is_visible(): self.chains.setdefault(id(sibs[j]), []).append(c)   # 숨김 처리된 클리핑 레이어는 합성에서 뺀다
 
     # ---------- 공통 ----------
     def vis(self, l):
@@ -204,7 +205,7 @@ class Semantic:
                         and all(abs(a - b) <= S3 for a, b in zip(j['bbox'], shb))):
                     keep.add(id(jl)); used.append(j)
             vb = (max(0, int(round(shb[0]))), int(round(shb[1])), min(self.W, int(round(shb[2]))), int(round(shb[3])))   # 캔버스 밖은 합성 시 검게 채워지므로 안쪽만
-            try: im = l.parent.composite(viewport=vb, force=True, layer_filter=lambda x: id(x) in keep)
+            try: im = l.parent.composite(viewport=vb, force=True, layer_filter=lambda x: id(x) in keep and x.is_visible())
             except Exception: im = None
             if im is None: continue
             it['merged'] = self.save_img(im, 'img', self.rid(l)); it['bbox'] = (vb[0], vb[1], vb[2], vb[3])
@@ -506,7 +507,7 @@ class Semantic:
         chain = self.chains.get(id(l))
         if chain:  # 클리핑된 층(색 입히기 등)을 포함해 합성
             par = l.parent; keep = {id(par), id(l)} | {id(c) for c in chain}
-            try: im = par.composite(viewport=l.bbox, force=True, layer_filter=lambda x: id(x) in keep)
+            try: im = par.composite(viewport=l.bbox, force=True, layer_filter=lambda x: id(x) in keep and x.is_visible())
             except Exception: im = None
             if im is not None: return self.save_img(im, 'img', self.rid(l))
         if self.has_rmask(l) and l.opacity >= 254:   # 레이어 마스크로 가려진 부분(로고 글자를 지우고 따로 얹는 경우 등)은 지운 채로 저장
@@ -866,7 +867,7 @@ class Semantic:
         self._carry = 0.0
         if id(g) in self.chains:  # 그룹 전체에 색 입히기 등 클리핑이 걸린 경우(로고 등): 한 장의 이미지로 저장
             par = g.parent; keep = {id(par), id(g)} | {id(c) for c in self.chains[id(g)]} | {id(d) for d in g.descendants()}
-            try: im = par.composite(viewport=g.bbox, force=True, layer_filter=lambda x: id(x) in keep)
+            try: im = par.composite(viewport=g.bbox, force=True, layer_filter=lambda x: id(x) in keep and x.is_visible())
             except Exception: im = None
             if im is not None:
                 src = self.save_img(im, 'img', self.rid(g)); cls = self.name('img', path); x0, y0, x1, y1 = g.bbox
@@ -886,7 +887,9 @@ class Semantic:
         sibs = list(g); keep_ids = {id(a) for a in art}; art_box = None
         for a in art:
             j = sibs.index(a) - 1
-            while j > 0 and sibs[j].clipping: keep_ids.add(id(sibs[j])); j -= 1
+            while j > 0 and sibs[j].clipping:
+                if sibs[j].is_visible(): keep_ids.add(id(sibs[j]))
+                j -= 1
             if a.clipping and j >= 0: keep_ids.add(id(sibs[j])); base = sibs[j]
             else: base = None
             b = base.bbox if base is not None else (max(a.bbox[0], gx0), max(a.bbox[1], gy0), min(a.bbox[2], gx1), min(a.bbox[3], gy1))
@@ -909,7 +912,7 @@ class Semantic:
             keep = {id(g)} | keep_ids | ({id(bg)} if full else set())
             ax0, ay0, ax1, ay1 = art_box
             cb = (max(ax0, 0), max(ay0, 0), min(ax1, self.W), min(ay1, self.H))  # 캔버스 밖 영역은 합성 시 검게 채워지므로 안쪽만 사용
-            im = g.composite(viewport=cb, force=True, layer_filter=lambda x: id(x) in keep) if cb[2] > cb[0] and cb[3] > cb[1] else None
+            im = g.composite(viewport=cb, force=True, layer_filter=lambda x: id(x) in keep and x.is_visible()) if cb[2] > cb[0] and cb[3] > cb[1] else None
             src = self.save_img(im, 'bg', self.rid(g)) if im is not None else None
             if src:
                 ax0, ay0, ax1, ay1 = cb
@@ -1124,6 +1127,14 @@ class Semantic:
                     pad = f'padding:0 {px(l_pad)}' if abs(l_pad - r_pad) <= 3 * self.S else f'padding:0 {px(r_pad)} 0 {px(l_pad)}'
                     self.rules[(('#' + HID), ('.' + WCLS))] += [pad, 'box-sizing:border-box']
             hdr_bottom = hh
+            g0 = next((x for x in groups if x is not header and not fixed(x) and not re.search(r'foot|푸터', x.name, re.I)), None)
+            if g0 is not None and g0.bbox[1] <= 2 * self.S and any(
+                    d.kind in ('pixel', 'shape') and not d.is_group() and self.vis(d) and not getattr(d, 'clipping', False) and d.width >= 0.9 * self.W and d.bbox[1] <= 2 * self.S and d.bbox[3] > hh
+                    for d in g0.descendants()):
+                # 첫 섹션의 전체 폭 배경 사진이 헤더 자리까지 덮고 있다: 헤더를 사진 위에 겹쳐 놓는다
+                self.rules[(('#' + HID),)] = [x for x in self.rules[(('#' + HID),)] if not x.startswith(('position', 'background'))] + ['position:absolute', 'top:0', 'left:0', 'z-index:100']
+                hdr_bottom = 0
+                self.notes.append('#header: 첫 화면 사진 위에 겹쳐 배치(position:absolute)')
             self.sec_ranges[HID] = (0, hh, 'header')
             top = f'<header id="{HID}"><div class="{WCLS}">{q.html}</div></header>'
         prev = hdr_bottom; bodies = []; first = True
@@ -1203,7 +1214,7 @@ class Semantic:
         """공통(base)과 다른 선언만. base에는 있는데 sig에는 없는 속성은 initial로 되돌린다."""
         if not base: return list(sig)
         keys = {x.split(':')[0] for x in sig}
-        return [x for x in sig if x not in base] + [x.split(':')[0] + ':initial' for x in base if x.split(':')[0] not in keys]
+        return [x for x in sig if x not in base] + [x.split(':')[0] + (':inherit' if x.startswith('font-family') else ':initial') for x in base if x.split(':')[0] not in keys]   # 본문 글꼴(Pretendard 등)로 되돌리려면 initial 이 아니라 inherit
 
     def finish(self, top, main, footer, aside):
         """공통 스타일은 한 번만 정의(전역), 공통이 없으면 섹션 부모를 둔 선택자(#sec1 .l_cont .txt h3)로 정의."""
